@@ -65,15 +65,35 @@ int main(void)
         char *argv[MAX_ARGS];
         int argc = parse_line(line, argv);
 
+        /* Pull out redirections (<, >, >>) so the program never sees them. */
+        char *in_file = NULL;
         char *out_file = NULL;
+        int append = 0;
+        int cmd_end = argc; /* index of the first operator = end of the command */
+
         for (int i = 0; i < argc; i++) {
-            if (strcmp(argv[i], ">") == 0) {
+            int is_in = strcmp(argv[i], "<") == 0;
+            int is_out = strcmp(argv[i], ">") == 0;
+            int is_append = strcmp(argv[i], ">>") == 0;
+
+            if (!is_in && !is_out && !is_append)
+                continue;
+
+            if (i < cmd_end)
+                cmd_end = i;
+
+            if (is_in) {
+                in_file = argv[i + 1];
+            } else {
                 out_file = argv[i + 1];
-                argv[i] = NULL;
-                argc = i;
-                break;
+                append = is_append;
             }
+
+            i++; /* skip the filename */
         }
+
+        argv[cmd_end] = NULL;
+        argc = cmd_end;
 
         if (argc == 0)
             continue;
@@ -94,8 +114,21 @@ int main(void)
         if (pid == 0) {
             signal(SIGINT, SIG_DFL);
 
+            /* Redirect in the child only, so the shell keeps its own stdin/stdout. */
+            if (in_file != NULL) {
+                int fd = open(in_file, O_RDONLY);
+                if (fd < 0) {
+                    perror(in_file);
+                    exit(1);
+                }
+                dup2(fd, STDIN_FILENO);
+                close(fd);
+            }
+
             if (out_file != NULL) {
-                int fd = open(out_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                /* > truncates the file, >> adds to the end */
+                int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
+                int fd = open(out_file, flags, 0644);
                 if (fd < 0) {
                     perror(out_file);
                     exit(1);
