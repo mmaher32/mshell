@@ -329,13 +329,13 @@ struct info_command {
 };
 
 static const struct info_command info_commands[] = {
-    {"github",   "my GitHub profile",
+    {"github",   "Muhammed's GitHub profile",
                  "https://github.com/mmaher32\n"},
-    {"linkedin", "my LinkedIn profile",
+    {"linkedin", "Muhammed's LinkedIn profile",
                  "https://www.linkedin.com/in/muhammed-maher/\n"},
-    {"gpa",      "my GPA",
+    {"gpa",      "Muhammed's GPA",
                  "GPA: 3.4\n"},
-    {"year",     "my current year at university",
+    {"year",     "Muhammed is ",
                  "4th year, Computer Science, Banha University (graduating 2027)\n"},
 };
 
