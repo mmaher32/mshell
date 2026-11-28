@@ -1,24 +1,31 @@
 # mshell
 
-A customized Unix shell written from scratch in C, with my own builtins planned. Built to understand how shells work underneath: processes, file descriptors, and signals.
+A Unix shell written from scratch in C, with a few builtins of my own. Built to understand how shells work underneath: processes, file descriptors, pipes, and signals.
 
 ```
 $ make run
-mshell> ls -la
+mshell> ls -la | grep main | wc -l
 mshell> sort < names.txt > sorted.txt
-mshell> echo done >> log.txt
-mshell> cd /tmp
+mshell> echo "hello   world" >> log.txt
+mshell> make && ./app || echo "failed with $?"
+mshell> cd /tmp ; pwd
+mshell> github
+https://github.com/mmaher32
 mshell> exit
 ```
 
 ## Features
 
-- **REPL loop**: reads input with `getline`, exits cleanly on `Ctrl+D` (EOF).
 - **Running programs**: `fork` + `execvp` + `waitpid`, with programs found through `PATH`.
-- **Arguments**: `ls -la /home` is split into separate arguments.
-- **Builtins**: `cd` (with no argument it goes to `$HOME`) and `exit`.
-- **Signals**: `Ctrl+C` stops the running program, not the shell. At the prompt it clears the line and prints a new prompt.
-- **Redirection**: `<` (input), `>` (overwrite output), `>>` (append output). They can be combined, for example `sort < in.txt > out.txt`.
+- **Pipes**: any number of commands, `a | b | c`, all running at the same time.
+- **Redirection**: `<`, `>`, `>>`, per command and combined with pipes: `cat < in | sort > out`.
+- **Command lists**: `;` always runs the next command, `&&` only after success, `||` only after failure.
+- **Exit status**: `$?`, with bash's conventions: `127` for command not found, `128 + n` for a program killed by signal `n`, `2` for syntax errors.
+- **Quotes**: `'single'` is fully literal, `"double"` keeps spaces and expands `$?`. Operators don't need spaces: `ls|wc -l`, `sort<in>out`.
+- **Syntax errors**: `| ls`, `ls |`, `ls && `, `; ;`, `ls >`, unclosed quotes. The whole line is checked before anything runs.
+- **Signals**: `Ctrl+C` stops the running program, not the shell. At the prompt it prints a new prompt.
+- **Builtins**: `cd` (with no argument it goes to `$HOME`), `exit [n]`, `help`.
+- **My own commands**: `github`, `linkedin`, `gpa`, `year`. They work with pipes and redirection like any program: `github > link.txt`.
 - **No memory leaks**: checked with `valgrind`.
 
 ## Build
@@ -34,19 +41,14 @@ make clean  # remove the binary
 ## How it works
 
 1. **Read** a line with `getline`, which allocates and grows the buffer itself.
-2. **Split** it into words with `strtok`.
-3. **Pull out redirections** (`<`, `>`, `>>`) so the program never sees them.
-4. **Builtins** (`cd`, `exit`) run inside the shell process itself. `cd` can't be a separate program, because a child's working directory dies with the child.
-5. **Everything else**: `fork` a child, which resets `SIGINT` to its default, sets up redirection with `open` + `dup2`, and then calls `execvp`. The shell waits for it with `waitpid`.
+2. **Tokenize** it with a small state machine that tracks whether it's inside quotes. Each token is a word or an operator (`| && || ; < > >>`). Quoting decides which one, so `"|"` is a plain word.
+3. **Check** the whole line for syntax errors before running anything.
+4. **Split** the line at `;`, `&&`, and `||` into pipelines. Each one runs or is skipped depending on the operator before it and the last exit status.
+5. **Build** each pipeline: split at `|` into commands, and pull each command's redirections out of its arguments. `$?` is expanded here, right before the pipeline runs, so `false ; echo $?` prints `1`.
+6. **Shell builtins** (`cd`, `exit`) run inside the shell process. `cd` can't be a separate program, because a child's working directory dies with the child.
+7. **Everything else** runs in children. For each command the shell creates a `pipe` to the next one and `fork`s. The child connects its stdin and stdout to the pipes with `dup2`, applies its file redirections, and then `execvp`s. The shell closes its copies of the pipe ends right away. Otherwise the reader would never see EOF and the pipeline would hang. It starts all children before waiting for any, so a writer never blocks on a full pipe with no reader running.
+8. **My own commands** (`github`, `help`, ...) are checked in the child just before `execvp`. That's why they work with pipes and redirection for free.
 
-## Roadmap
+## Not supported
 
-- [ ] Pipes: `ls | grep main`
-- [ ] Exit status and `$?`
-- [ ] `&&`, `||`, `;`
-- [ ] Quotes: `echo "hello   world"`, plus operators with no spaces like `ls>out.txt`
-- [ ] Environment variables: `$HOME`, `export`, `unset`
-- [ ] Custom builtins of my own
-- [ ] Background jobs: `sleep 10 &`
-- [ ] Job control: `Ctrl+Z`, `fg`, `bg`
-- [ ] History and arrow keys
+Environment variables (`$HOME`, `export`), background jobs (`&`), job control (`Ctrl+Z`, `fg`), history and arrow keys, escape characters (`\`), and globbing (`*.c`, which the shell passes through as is).
