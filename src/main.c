@@ -87,7 +87,12 @@ static void expand_status(char *s)
 
     while (*r != '\0') {
         if (strncmp(r, STATUS_MARK, 3) == 0) {
-            w += sprintf(w, "%d", last_status);
+            /* Format into a separate buffer: sprintf straight into w would
+             * also write a '\0', which can land on r[3], a byte not read yet. */
+            char num[4];
+            int k = sprintf(num, "%d", last_status);
+            memcpy(w, num, k);
+            w += k;
             r += 3;
         } else {
             *w++ = *r++;
