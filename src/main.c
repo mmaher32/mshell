@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #define MAX_ARGS 64
+#define MAX_CMDS 16 /* max commands in one pipeline: a | b | c ... */
 
 /* Return values of run_builtin() */
 #define NOT_BUILTIN 0
@@ -62,6 +63,44 @@ static int parse_line(char *line, char **argv)
 
     argv[argc] = NULL;
     return argc;
+}
+
+/* Split argv at every "|" into cmds[0], cmds[1], ...
+ * The strings are not copied: cmds[i].argv points into the same line.
+ * Returns the number of commands, or -1 on syntax error. */
+static int split_pipeline(char **argv, int argc, struct command *cmds)
+{
+    int n = 0;        /* index of the command being filled */
+    cmds[0].argc = 0;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "|") == 0) {
+            cmds[n].argv[cmds[n].argc] = NULL; /* close current command */
+            n++;
+            if (n == MAX_CMDS) {
+                fprintf(stderr, "mshell: too many commands in pipeline\n");
+                return -1;
+            }
+            cmds[n].argc = 0;               /* start the next one */
+            continue;
+        }
+        cmds[n].argv[cmds[n].argc] = argv[i];
+        cmds[n].argc++;
+    }
+    cmds[n].argv[cmds[n].argc] = NULL;      /* close the last command */
+    n++;                                    /* index -> count */
+
+    /* "| ls", "ls |", "ls | | wc" all leave an empty command */
+    if (n > 1) {
+        for (int i = 0; i < n; i++) {
+            if (cmds[i].argc == 0) {
+                fprintf(stderr, "mshell: syntax error near '|'\n");
+                return -1;
+            }
+        }
+    }
+
+    return n;
 }
 
 /* Pull <, >, >> and their filenames out of cmd->argv so the program never
@@ -154,27 +193,79 @@ static void apply_redirections(const struct command *cmd)
     }
 }
 
-/* fork, set up the child, exec the program, wait for it. */
-static void execute(const struct command *cmd)
+/* Run cmds[0] | cmds[1] | ... | cmds[n-1]. Works for n == 1 too (no pipe).
+ * All children are started first, then waited for: they must run at the
+ * same time, or a writer can block forever on a full pipe. */
+static void execute_pipeline(struct command *cmds, int n)
 {
-    pid_t pid = fork();
+    pid_t pids[MAX_CMDS];
+    int started = 0;  /* how many children were forked */
+    int prev_read = -1; /* read end of the previous pipe, -1 for the first cmd */
 
-    if (pid < 0) {
-        perror("fork");
-        return;
+    for (int i = 0; i < n; i++) {
+        int fds[2] = {-1, -1};
+        int has_next = (i < n - 1); /* last command writes to the terminal */
+
+        if (has_next && pipe(fds) < 0) {
+            perror("pipe");
+            break;
+        }
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            if (has_next) {
+                close(fds[0]);
+                close(fds[1]);
+            }
+            break;
+        }
+
+        if (pid == 0) {
+            /* Child: restore default Ctrl+C so it kills the program */
+            signal(SIGINT, SIG_DFL);
+
+            /* stdin from the previous command's pipe */
+            if (prev_read != -1) {
+                dup2(prev_read, STDIN_FILENO);
+                close(prev_read);
+            }
+
+            /* stdout into the next command's pipe */
+            if (has_next) {
+                dup2(fds[1], STDOUT_FILENO);
+                close(fds[0]); /* this child never reads its own pipe */
+                close(fds[1]);
+            }
+
+            /* After the pipe dup2s, so a file wins: "ls > f | wc" writes to f */
+            apply_redirections(&cmds[i]);
+
+            execvp(cmds[i].argv[0], cmds[i].argv);
+            perror(cmds[i].argv[0]); /* only reached if exec failed */
+            exit(1);
+        }
+
+        /* Parent */
+        pids[started++] = pid;
+
+        /* The child has its own copy now; keeping ours open would stop the
+         * reader from ever getting EOF. */
+        if (prev_read != -1)
+            close(prev_read);
+
+        if (has_next) {
+            close(fds[1]);       /* parent never writes */
+            prev_read = fds[0];  /* next command reads from here */
+        }
     }
 
-    if (pid == 0) {
-        /* Child: restore default Ctrl+C so it kills the program */
-        signal(SIGINT, SIG_DFL);
-        apply_redirections(cmd);
-        execvp(cmd->argv[0], cmd->argv);
-        /* Only reached if exec failed */
-        perror("mshell");
-        exit(1);
-    }
+    /* If we broke out early, the last read end may still be open */
+    if (prev_read != -1 && started < n)
+        close(prev_read);
 
-    waitpid(pid, NULL, 0);
+    for (int i = 0; i < started; i++)
+        waitpid(pids[i], NULL, 0);
 }
 
 int main(void)
@@ -201,22 +292,45 @@ int main(void)
         if (len > 0 && line[len - 1] == '\n')
             line[len - 1] = '\0';
 
-        struct command cmd;
-        cmd.argc = parse_line(line, cmd.argv);
+        char *argv[MAX_ARGS];
+        int argc = parse_line(line, argv);
 
-        if (parse_redirections(&cmd) != 0)
+        struct command cmds[MAX_CMDS];
+        int n = split_pipeline(argv, argc, cmds);
+        if (n < 0)
             continue;
 
-        if (cmd.argc == 0) /* empty line or only redirections */
+        /* Redirections are per command: "cat < in | sort > out" */
+        int bad = 0;
+        for (int i = 0; i < n; i++) {
+            if (parse_redirections(&cmds[i]) != 0) {
+                bad = 1;
+                break;
+            }
+            /* "ls | > out": the command is empty once the redirection is gone */
+            if (n > 1 && cmds[i].argc == 0) {
+                fprintf(stderr, "mshell: syntax error near '|'\n");
+                bad = 1;
+                break;
+            }
+        }
+        if (bad)
             continue;
 
-        int builtin = run_builtin(&cmd);
-        if (builtin == BUILTIN_EXIT)
-            break;
-        if (builtin == BUILTIN_DONE)
+        if (n == 1 && cmds[0].argc == 0) /* empty line or only redirections */
             continue;
 
-        execute(&cmd);
+        /* Builtins only when alone. In bash, "cd /tmp | ls" runs cd in a
+         * child, so the shell's directory doesn't change anyway. */
+        if (n == 1) {
+            int builtin = run_builtin(&cmds[0]);
+            if (builtin == BUILTIN_EXIT)
+                break;
+            if (builtin == BUILTIN_DONE)
+                continue;
+        }
+
+        execute_pipeline(cmds, n);
     }
 
     free(line);
